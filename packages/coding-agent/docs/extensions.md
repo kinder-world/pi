@@ -351,12 +351,13 @@ flowchart TD
 
 The model request runs these hooks in order:
 
-1. `context` (can modify conversation messages)
-2. `context_with_system` (can modify the full transcript)
-3. `before_provider_headers` (can mutate headers)
-4. `before_provider_request` (can inspect or replace the payload)
-5. `after_provider_response` (status and headers of each HTTP response, including errors and retried attempts; successful responses fire before their stream is consumed)
-6. `provider_stream_event` (raw parsed stream events) and `message_start` / `message_update` / `message_end` for the assistant message
+1. `before_model_request` (can change thinking or stop the request after the physical model is chosen)
+2. `context` (can modify conversation messages)
+3. `context_with_system` (can modify the full transcript)
+4. `before_provider_headers` (can mutate headers)
+5. `before_provider_request` (can inspect or replace the payload)
+6. `after_provider_response` (status and headers of each HTTP response, including errors and retried attempts; successful responses fire before their stream is consumed)
+7. `provider_stream_event` (raw parsed stream events) and `message_start` / `message_update` / `message_end` for the assistant message
 
 A tool call that executes runs these hooks in order:
 
@@ -418,7 +419,7 @@ Handlers run in extension load order, then registration order. Some events notif
 | Notification | Return values are ignored. Use the event for observation only. |
 | In-place mutation | Later handlers see changes to values such as `before_provider_headers.headers`, `before_agent_start.systemPromptOptions`, and `tool_call.input`. |
 | Chained transformation | Later handlers receive the value returned by earlier `input`, `context`, `context_with_system`, `message_end`, `tool_result`, and `before_provider_request` handlers. |
-| Gate | A handled input, blocked tool call, cancelled session operation, or handled `user_bash` command stops that operation's normal fallback path. |
+| Gate | A handled input, blocked tool call, cancelled session operation, stopped `before_model_request`, or handled `user_bash` command stops that operation's normal fallback path. |
 | Actionable boundary | Each `turn_end` or `agent_before_settle` handler sees the entries and continuation decision proposed so far. |
 | Last override | The last `cache_warming_decision` handler that returns an action wins. |
 
@@ -811,6 +812,35 @@ pi.on("tool_execution_end", async (event, ctx) => {
 ```
 
 All three events, `tool_call`, and `tool_result` carry `parentToolCallId` when another tool made the call; see [Calling Other Tools](#calling-other-tools).
+
+#### before_model_request
+
+Runs after `turn_start` and [virtual model routing](virtual-models.md), once the physical model for the request is fixed and before Pi prepares the provider payload.
+It runs for agent continuations and agent-level retries, not for retries inside a provider, direct model calls, compaction, or cache warm-ups.
+
+Use `event.model` for the physical model and `event.thinkingLevel` for the request level.
+`ctx.model` and `ctx.thinkingLevel` still describe the session selection.
+A handler that changes the selection does not reroute the request already being prepared.
+
+```typescript
+pi.on("before_model_request", (event) => {
+  if (
+    event.model.provider === "my-gateway" &&
+    event.model.id === "my-model" &&
+    (event.thinkingLevel === "xhigh" || event.thinkingLevel === "max")
+  ) {
+    if (event.supportedThinkingLevels.includes("high")) {
+      return { action: "set_thinking_level", thinkingLevel: "high" };
+    }
+    return { action: "stop", reason: "This request requires a model that supports high thinking" };
+  }
+});
+```
+
+Return nothing to keep the current request level, or return `{ action: "set_thinking_level", thinkingLevel }` with a level from `event.supportedThinkingLevels`.
+Later handlers see that override, and the assistant response records the level used for dispatch without changing the session's selected level.
+Returning `{ action: "stop", reason? }`, throwing, or returning an invalid result ends the run without sending this request or retrying it.
+If the run is aborted while a handler is pending, Pi stops waiting and does not run later handlers or send the request; use `ctx.signal` to cancel work started by the handler itself.
 
 #### context
 
@@ -2114,7 +2144,7 @@ pi.registerCommand("my-setup-teardown", {
 
 ### pi.registerVirtualModel(model) / pi.unregisterVirtualModel(provider, id)
 
-Register a selectable catalog entry that routes each request to a physical model. `ctx.model` and the session's model selection name the virtual model; assistant messages record the physical model and thinking level the router picked. Registering the same provider and ID again replaces the virtual model. See [Virtual Models](virtual-models.md).
+Register a selectable catalog entry that routes each request to a physical model. `ctx.model` and the session's model selection name the virtual model; assistant messages record the physical model and the dispatched thinking level, which [`before_model_request`](#before_model_request) can override. Registering the same provider and ID again replaces the virtual model. See [Virtual Models](virtual-models.md).
 
 ### pi.registerMcpServer(name, config) / pi.unregisterMcpServer(name) / pi.getMcpServers()
 
