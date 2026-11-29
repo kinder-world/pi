@@ -923,6 +923,16 @@ export interface ContextWithSystemEvent {
 	messages: AgentMessage[];
 }
 
+/** Fired once per agent request after the physical model is chosen, before provider serialization. */
+export interface BeforeModelRequestEvent {
+	readonly type: "before_model_request";
+	/** The model that will receive this request, not the session's selected model. */
+	readonly model: Readonly<Model<Api>>;
+	/** The current request level, including overrides from earlier handlers. */
+	readonly thinkingLevel: ThinkingLevel;
+	readonly supportedThinkingLevels: readonly ThinkingLevel[];
+}
+
 /** Fired before a provider request is sent. Can replace the payload. */
 export interface BeforeProviderRequestEvent {
 	type: "before_provider_request";
@@ -1439,6 +1449,7 @@ export type ExtensionEvent =
 	| ContextEvent
 	| ContextWithSystemEvent
 	| CacheWarmingDecisionEvent
+	| BeforeModelRequestEvent
 	| BeforeProviderRequestEvent
 	| BeforeProviderHeadersEvent
 	| AfterProviderResponseEvent
@@ -1475,6 +1486,11 @@ export interface ContextEventResult {
 
 export type TurnEndEventResult = BoundaryResult;
 export type AgentBeforeSettleEventResult = BoundaryResult;
+
+/** Override the thinking level for this request only, or stop it before dispatch. */
+export type BeforeModelRequestEventResult =
+	| { action: "set_thinking_level"; thinkingLevel: ThinkingLevel }
+	| { action: "stop"; reason?: string };
 
 export type BeforeProviderRequestEventResult = unknown;
 
@@ -1681,6 +1697,10 @@ export interface ExtensionAPI {
 	on(
 		event: "cache_warming_decision",
 		handler: ExtensionHandler<CacheWarmingDecisionEvent, CacheWarmingDecisionEventResult>,
+	): () => void;
+	on(
+		event: "before_model_request",
+		handler: ExtensionHandler<BeforeModelRequestEvent, BeforeModelRequestEventResult>,
 	): () => void;
 	on(
 		event: "before_provider_request",

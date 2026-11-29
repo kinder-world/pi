@@ -874,37 +874,49 @@ export class AgentSession {
 				return { previous, context: previous?.context ?? canonicalContext, projection };
 			};
 			let { previous, context, projection } = await prepare();
-			const model = previous?.model ?? this.agent.state.model;
-			const thinkingLevel = previous?.thinkingLevel ?? this.agent.state.thinkingLevel;
-			if (!isVirtualModel(model)) return { ...previous, context, model, thinkingLevel };
+			let model = previous?.model ?? this.agent.state.model;
+			let thinkingLevel = previous?.thinkingLevel ?? this.agent.state.thinkingLevel;
+			if (isVirtualModel(model)) {
+				// The selection stays in agent state; only this request uses the routed model. A routing
+				// failure rejects, which ends the run with an error response. Only messages the user wrote
+				// start a turn; extension messages can follow them, e.g. from before_agent_start.
+				const lastResponse = context.messages.findLastIndex((message) => message.role === "assistant");
+				const userTurn = context.messages.slice(lastResponse + 1).some((message) => message.role === "user");
+				const state = getVirtualModelState(this.sessionManager.getBranch(), model.provider, model.id);
+				const route = await this._modelRuntime.resolveModel(model, convertToLlm(context.messages), {
+					reason: failed ? "retry" : userTurn ? "user" : "continuation",
+					thinkingLevel,
+					signal,
+					failed,
+					state,
+				});
+				if (route.state !== undefined && route.state !== state) {
+					const data: VirtualModelStateData = { provider: model.provider, modelId: model.id, state: route.state };
+					const entry = this.sessionManager.getEntry(
+						this.sessionManager.appendCustomEntry(VIRTUAL_MODEL_STATE_ENTRY, data),
+					);
+					if (entry) this._emit({ type: "entry_appended", entry });
+				}
+				// The route stands: the router already decided this request. The state entry does not change
+				// the projection.
+				if (this._exceedsCompactionThreshold(route.model, projection)) {
+					await this._runAutoCompaction("threshold", false);
+					({ previous, context } = await prepare());
+				}
+				({ model, thinkingLevel } = route);
+			}
 
-			// The selection stays in agent state; only this request uses the routed model. A routing
-			// failure rejects, which ends the run with an error response. Only messages the user wrote
-			// start a turn; extension messages can follow them, e.g. from before_agent_start.
-			const lastResponse = context.messages.findLastIndex((message) => message.role === "assistant");
-			const userTurn = context.messages.slice(lastResponse + 1).some((message) => message.role === "user");
-			const state = getVirtualModelState(this.sessionManager.getBranch(), model.provider, model.id);
-			const route = await this._modelRuntime.resolveModel(model, convertToLlm(context.messages), {
-				reason: failed ? "retry" : userTurn ? "user" : "continuation",
-				thinkingLevel,
-				signal,
-				failed,
-				state,
-			});
-			if (route.state !== undefined && route.state !== state) {
-				const data: VirtualModelStateData = { provider: model.provider, modelId: model.id, state: route.state };
-				const entry = this.sessionManager.getEntry(
-					this.sessionManager.appendCustomEntry(VIRTUAL_MODEL_STATE_ENTRY, data),
-				);
-				if (entry) this._emit({ type: "entry_appended", entry });
+			if (this._extensionRunner.hasHandlers("before_model_request")) {
+				try {
+					thinkingLevel = await this._extensionRunner.emitBeforeModelRequest(model, thinkingLevel, signal);
+					signal?.throwIfAborted();
+				} catch (error) {
+					// Policy rejections end this run; their messages must not trigger provider-error recovery.
+					this._agentRunAbortRequested = true;
+					throw error;
+				}
 			}
-			// The route stands: the router already decided this request. The state entry does not change
-			// the projection.
-			if (this._exceedsCompactionThreshold(route.model, projection)) {
-				await this._runAutoCompaction("threshold", false);
-				({ previous, context } = await prepare());
-			}
-			return { ...previous, context, model: route.model, thinkingLevel: route.thinkingLevel };
+			return { ...previous, context, model, thinkingLevel };
 		};
 	}
 

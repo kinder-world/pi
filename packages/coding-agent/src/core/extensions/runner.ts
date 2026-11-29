@@ -2,9 +2,11 @@
  * Extension runner - executes extensions and manages their lifecycle.
  */
 
-import type { AgentMessage, AgentTool } from "@earendil-works/pi-agent-core";
+import type { AgentMessage, AgentTool, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import {
+	type Api,
 	getCurrentSystemMessage,
+	getSupportedThinkingLevels,
 	type ImageContent,
 	type Model,
 	type Provider,
@@ -12,6 +14,7 @@ import {
 } from "@earendil-works/pi-ai";
 import type { KeyId } from "@earendil-works/pi-tui";
 import { type Theme, theme } from "../../modes/interactive/theme/theme.ts";
+import { raceWithAbortSignal } from "../../utils/abort.ts";
 import type { CacheWarmingAction } from "../cache-warmer.ts";
 import type { ResourceDiagnostic } from "../diagnostics.ts";
 import type { KeybindingsConfig } from "../keybindings.ts";
@@ -31,6 +34,7 @@ import type {
 	BeforeAgentStartEvent,
 	BeforeAgentStartEventResult,
 	BeforeAgentStartUserEvent,
+	BeforeModelRequestEvent,
 	BeforeProviderHeadersEvent,
 	BeforeProviderRequestEvent,
 	BoundaryContextPreview,
@@ -190,6 +194,7 @@ type RunnerEmitEvent = Exclude<
 	| ContextEvent
 	| ContextWithSystemEvent
 	| CacheWarmingDecisionEvent
+	| BeforeModelRequestEvent
 	| BeforeProviderRequestEvent
 	| BeforeProviderHeadersEvent
 	| BeforeAgentStartEvent
@@ -1375,6 +1380,61 @@ export class ExtensionRunner {
 		}
 
 		return currentMessages;
+	}
+
+	async emitBeforeModelRequest(
+		model: Model<Api>,
+		thinkingLevel: ThinkingLevel,
+		signal?: AbortSignal,
+	): Promise<ThinkingLevel> {
+		signal?.throwIfAborted();
+		const type = "before_model_request";
+		const ctx = this.createContext();
+		const supportedThinkingLevels = Object.freeze(getSupportedThinkingLevels(model));
+
+		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, type)) {
+			for (const handler of handlers) {
+				let stopReason: string;
+				try {
+					const event: BeforeModelRequestEvent = { type, model, thinkingLevel, supportedThinkingLevels };
+					const result = await raceWithAbortSignal(Promise.resolve(handler(event, ctx)), signal);
+					signal?.throwIfAborted();
+					if (result === undefined) continue;
+
+					// JavaScript extensions can return results outside the typed contract.
+					if (typeof result !== "object" || result === null) {
+						throw new Error("Invalid before_model_request handler result");
+					}
+					const { action, thinkingLevel: level, reason } = result as Record<string, unknown>;
+					if (action === "set_thinking_level") {
+						const supportedLevel = supportedThinkingLevels.find((candidate) => candidate === level);
+						if (supportedLevel === undefined) {
+							throw new Error(
+								`before_model_request returned an unsupported thinking level for ${model.provider}/${model.id}`,
+							);
+						}
+						thinkingLevel = supportedLevel;
+						continue;
+					}
+					if (action !== "stop" || (reason !== undefined && typeof reason !== "string")) {
+						throw new Error("Invalid before_model_request handler result");
+					}
+					stopReason = reason || "Model request stopped by an extension";
+				} catch (error) {
+					signal?.throwIfAborted();
+					this.emitError({
+						extensionPath: ext.path,
+						event: type,
+						error: error instanceof Error ? error.message : String(error),
+						stack: error instanceof Error ? error.stack : undefined,
+					});
+					throw error;
+				}
+				throw new Error(stopReason);
+			}
+		}
+
+		return thinkingLevel;
 	}
 
 	async emitBeforeProviderRequest(payload: unknown): Promise<unknown> {
